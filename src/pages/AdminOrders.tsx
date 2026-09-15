@@ -22,7 +22,7 @@ function StatusBadge({ value, statuses, fallbackColor }: { value: string; status
 export default function AdminOrders() {
   const { orders, deleteOrder, updateOrder, fetchOrders, loadingOrders, orderStatuses, paymentStatuses, networks } = useAdmin();
   const [searchParams] = useSearchParams();
-  const pageSize = 10;
+  const pageSize = 500;
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>(searchParams.get('status') || '');
