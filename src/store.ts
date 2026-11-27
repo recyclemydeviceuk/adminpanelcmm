@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import type {
   Order, Device, PricingEntry, UtilityItem, ApiRequestLog, Partner,
   OrderSource, OrderStatus, DeviceGrade, PostageMethod, PaymentMethod, PaymentStatus,
@@ -223,11 +223,81 @@ export function generateId(): string {
 // This is a simple in-memory store using React state.
 // In production, replace with Supabase / API calls.
 
+/** Orders fetched per request; more load as the Orders page scrolls. */
+export const ORDERS_PAGE_SIZE = 50;
+
+type OrderListQuery = Parameters<typeof orderApi.getAllOrders>[0] & {};
+
+/** Map one order row from GET /orders (snake_case or camelCase keys). */
+function mapOrderRow(o: any): Order {
+  // Backend may emit snake_case or camelCase keys — accept both.
+  const payout = o.payoutDetails || o.payout_details;
+  const counter = o.counterOffer || o.counter_offer;
+  return ({
+    id: o._id || o.id,
+    orderNumber: o.orderNumber,
+    source: o.source,
+    status: o.status,
+    createdAt: o.createdAt,
+    updatedAt: o.updatedAt,
+    customerName: o.customerName,
+    customerPhone: o.customerPhone,
+    customerEmail: o.customerEmail || '',
+    customerAddress: o.customerAddress,
+    city: o.city ?? null,
+    postcode: o.postcode ?? null,
+    deviceId: o.deviceId || '',
+    deviceName: o.deviceName,
+    network: o.network,
+    deviceGrade: o.deviceGrade,
+    storage: o.storage,
+    offeredPrice: o.offeredPrice,
+    finalPrice: o.finalPrice,
+    postageMethod: o.postageMethod,
+    paymentMethod: o.paymentMethod || 'bank',
+    paymentStatus: o.paymentStatus || 'PENDING',
+    // Map the payout the same way the detail view does so the account
+    // name (stored as `accountName`) shows in the list-sourced detail
+    // page too — previously bankName was undefined here and the admin
+    // saw a blank account-name row for direct website orders.
+    payoutDetails: payout
+      ? {
+          bankName: payout.accountName || payout.account_name || '',
+          accountNumber: payout.accountNumber || payout.account_number || '',
+          sortCode: payout.sortCode || payout.sort_code || '',
+        }
+      : { bankName: '', accountNumber: '', sortCode: '' },
+    transactionId: o.transactionId,
+    priceRevisionReason: o.priceRevisionReason,
+    partnerName: o.partnerName || null,
+    counterOffer: counter
+      ? {
+          hasCounterOffer: !!(counter.hasCounterOffer ?? counter.has_counter_offer),
+          latestOfferId: counter.latestOfferId ?? counter.latest_offer_id,
+          status: counter.status,
+          revisedPrice: counter.revisedPrice ?? counter.revised_price ?? null,
+          respondedAt: counter.respondedAt ?? counter.responded_at ?? null,
+          reason: counter.reason ?? null,
+        }
+      : undefined,
+  });
+}
+
 export function useAdminStore() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [loadingOrders, setLoadingOrders] = useState(true);
   const [ordersPage, setOrdersPage] = useState(1);
   const [ordersHasMore, setOrdersHasMore] = useState(true);
+  const [ordersTotal, setOrdersTotal] = useState(0);
+  const [loadingMoreOrders, setLoadingMoreOrders] = useState(false);
+  const [ordersError, setOrdersError] = useState<string | null>(null);
+  const ordersQueryRef = useRef<OrderListQuery>({});
+  const ordersPageRef = useRef(1);
+  const ordersHasMoreRef = useRef(true);
+  const ordersLoadingMoreRef = useRef(false);
+  const ordersRequestRef = useRef(0);
+  // Set once fetchOrderById exists below; lets updates refresh one row.
+  const fetchOrderByIdRef = useRef<((id: string) => Promise<Order | null>) | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
   const [devicesPage, setDevicesPage] = useState(1);
   const [devicesHasMore, setDevicesHasMore] = useState(true);
@@ -249,120 +319,69 @@ export function useAdminStore() {
   const [partners, setPartners] = useState<Partner[]>([]);
   const [loadingPartners, setLoadingPartners] = useState(true);
 
-  const fetchOrders = useCallback(async (params?: Parameters<typeof orderApi.getAllOrders>[0], append = false) => {
-    try {
-      setLoadingOrders(true);
-      const page = params?.page ?? (append ? ordersPage : 1);
-      const requestParams = { ...params };
-      if (requestParams.page === undefined) {
-        requestParams.page = page;
-      }
-      
-      console.log('🔄 fetchOrders called with params:', { params: requestParams, append, page });
-      console.log('🔑 Auth token exists:', !!localStorage.getItem('adminAuthToken'));
-      console.log('🌐 API Base URL:', import.meta.env.VITE_API_URL || 'http://localhost:8000/api');
-      
-      const res = await orderApi.getAllOrders(requestParams);
-      
-      console.log('📡 Raw API response:', res);
-      console.log('✅ Response success:', res.success);
-      console.log('📦 Response data type:', typeof res.data, Array.isArray(res.data) ? 'array' : 'object');
-      console.log('📊 Response data:', res.data);
-      
-      // Python backend returns data as direct array, not nested under data.orders
-      const ordersArr: any[] = Array.isArray(res.data) ? res.data : (res.data?.orders || []);
-      console.log('🔄 Processed orders array:', ordersArr);
-      console.log('📈 Orders count:', ordersArr.length);
-      
-      if (res.success && ordersArr.length >= 0) {
-        const mapped = ordersArr.map((o: any): Order => {
-          // Backend may emit snake_case or camelCase keys — accept both.
-          const payout = o.payoutDetails || o.payout_details;
-          const counter = o.counterOffer || o.counter_offer;
-          return ({
-          id: o._id || o.id,
-          orderNumber: o.orderNumber,
-          source: o.source,
-          status: o.status,
-          createdAt: o.createdAt,
-          updatedAt: o.updatedAt,
-          customerName: o.customerName,
-          customerPhone: o.customerPhone,
-          customerEmail: o.customerEmail || '',
-          customerAddress: o.customerAddress,
-          city: o.city ?? null,
-          postcode: o.postcode ?? null,
-          deviceId: o.deviceId || '',
-          deviceName: o.deviceName,
-          network: o.network,
-          deviceGrade: o.deviceGrade,
-          storage: o.storage,
-          offeredPrice: o.offeredPrice,
-          finalPrice: o.finalPrice,
-          postageMethod: o.postageMethod,
-          paymentMethod: o.paymentMethod || 'bank',
-          paymentStatus: o.paymentStatus || 'PENDING',
-          // Map the payout the same way the detail view does so the account
-          // name (stored as `accountName`) shows in the list-sourced detail
-          // page too — previously bankName was undefined here and the admin
-          // saw a blank account-name row for direct website orders.
-          payoutDetails: payout
-            ? {
-                bankName: payout.accountName || payout.account_name || '',
-                accountNumber: payout.accountNumber || payout.account_number || '',
-                sortCode: payout.sortCode || payout.sort_code || '',
-              }
-            : { bankName: '', accountNumber: '', sortCode: '' },
-          transactionId: o.transactionId,
-          priceRevisionReason: o.priceRevisionReason,
-          partnerName: o.partnerName || null,
-          counterOffer: counter
-            ? {
-                hasCounterOffer: !!(counter.hasCounterOffer ?? counter.has_counter_offer),
-                latestOfferId: counter.latestOfferId ?? counter.latest_offer_id,
-                status: counter.status,
-                revisedPrice: counter.revisedPrice ?? counter.revised_price ?? null,
-                respondedAt: counter.respondedAt ?? counter.responded_at ?? null,
-                reason: counter.reason ?? null,
-              }
-            : undefined,
-          });
-        });
-        
-        console.log('🎯 Mapped orders:', mapped);
-        
-        if (append) {
-          setOrders(prev => [...prev, ...mapped]);
-        } else {
-          setOrders(mapped);
-          setOrdersPage(page);
-        }
-        const pagination = (res as any).pagination;
-        console.log('📄 Pagination info:', pagination);
-        setOrdersHasMore(pagination ? pagination.hasNextPage : false);
-        if (append) {
-          setOrdersPage(prev => prev + 1);
-        }
-      } else {
-        console.warn('⚠️ API call failed or returned no data:', { success: res.success, ordersLength: ordersArr.length });
-      }
-    } catch (error: any) {
-      console.error('❌ Failed to fetch orders:', error);
-      console.error('📋 Error details:', {
-        message: error?.message,
-        response: error?.response?.data,
-        status: error?.response?.status
-      });
-    } finally {
-      setLoadingOrders(false);
+  // Orders load one page at a time (the Orders page fetches more as you
+  // scroll). Asking the backend for every order in one response ran the
+  // server out of memory and timed the request out, so the list never loaded.
+  const fetchOrders = useCallback(async (params?: OrderListQuery, append = false) => {
+    // append=true loads the next page of the current query. Otherwise this
+    // loads page 1 of `params`, or of the last query when called with none.
+    if (!append && params) {
+      const { page: _page, limit: _limit, ...query } = params;
+      ordersQueryRef.current = query;
     }
-  }, [ordersPage]);
+    const query = ordersQueryRef.current;
+    const page = append ? ordersPageRef.current + 1 : 1;
+    const requestId = ++ordersRequestRef.current;
+    if (append) {
+      ordersLoadingMoreRef.current = true;
+      setLoadingMoreOrders(true);
+    } else {
+      setLoadingOrders(true);
+      setOrdersError(null);
+    }
+    try {
+      const res = await orderApi.getAllOrders({ ...query, page, limit: ORDERS_PAGE_SIZE });
+      // A newer query (filter change, refresh) replaced this request.
+      if (requestId !== ordersRequestRef.current) return;
+      const ordersArr: any[] = Array.isArray(res.data) ? res.data : ((res.data as any)?.orders || []);
+      const mapped = ordersArr.map(mapOrderRow);
+      if (append) {
+        setOrders(prev => {
+          const seen = new Set(prev.map(o => o.id));
+          return [...prev, ...mapped.filter(o => !seen.has(o.id))];
+        });
+      } else {
+        setOrders(mapped);
+      }
+      ordersPageRef.current = page;
+      setOrdersPage(page);
+      const pagination = (res as any).pagination;
+      const hasMore = pagination ? Boolean(pagination.hasNextPage) : false;
+      ordersHasMoreRef.current = hasMore;
+      setOrdersHasMore(hasMore);
+      setOrdersTotal(pagination ? Number(pagination.total) || 0 : mapped.length);
+    } catch (error: any) {
+      if (requestId !== ordersRequestRef.current) return;
+      console.error('Failed to fetch orders:', error?.message || error);
+      setOrdersError(
+        error?.code === 'ECONNABORTED'
+          ? 'Loading orders timed out. Please try again.'
+          : 'Could not load orders. Please check your connection and try again.'
+      );
+    } finally {
+      if (requestId === ordersRequestRef.current) {
+        setLoadingOrders(false);
+        setLoadingMoreOrders(false);
+        ordersLoadingMoreRef.current = false;
+      }
+    }
+  }, []);
 
   const loadMoreOrders = useCallback(async () => {
-    if (!loadingOrders && ordersHasMore) {
-      await fetchOrders({}, true);
+    if (!ordersLoadingMoreRef.current && ordersHasMoreRef.current) {
+      await fetchOrders(undefined, true);
     }
-  }, [fetchOrders, loadingOrders, ordersHasMore]);
+  }, [fetchOrders]);
 
   const fetchPricing = useCallback(async (append = false) => {
     try {
@@ -515,11 +534,12 @@ export function useAdminStore() {
     };
 
     fetchData();
-    fetchOrders();
+    // Orders are not loaded here: the Orders page loads them a page at a
+    // time, and the dashboard uses its own summary endpoints.
     fetchDevices();
     fetchPricing();
     fetchApiLogs();
-  }, [fetchOrders, fetchDevices, fetchPricing, fetchApiLogs]);
+  }, [fetchDevices, fetchPricing, fetchApiLogs]);
 
   // ── Orders ────────────────────────────────────────────────────────────────
   const addOrder = useCallback(async (order: Omit<Order, 'id' | 'orderNumber' | 'createdAt' | 'updatedAt'>) => {
@@ -553,6 +573,15 @@ export function useAdminStore() {
     }
   }, [fetchOrders]);
 
+  // After an edit, show the change at once, then replace the row with the
+  // server's copy (status changes can also flip payment status). Only that
+  // one order is fetched; the loaded list and scroll position are kept.
+  const refreshOrderRow = useCallback(async (id: string, updates: Partial<Order>) => {
+    setOrders(prev => prev.map(o => (o.id === id ? { ...o, ...updates } : o)));
+    const fresh = await fetchOrderByIdRef.current?.(id);
+    if (fresh) setOrders(prev => prev.map(o => (o.id === id ? fresh : o)));
+  }, []);
+
   const updateOrder = useCallback(async (id: string, updates: Partial<Order>) => {
     try {
       if (updates.status) {
@@ -560,13 +589,12 @@ export function useAdminStore() {
       } else {
         await orderApi.updateOrder(id, updates as any);
       }
-      // Refetch to ensure UI matches backend state
-      await fetchOrders();
+      await refreshOrderRow(id, updates);
     } catch (error) {
       console.error('Failed to update order:', error);
       throw error;
     }
-  }, [fetchOrders]);
+  }, [refreshOrderRow]);
 
   const deleteOrder = useCallback(async (id: string) => {
     // Optimistically remove from the list so the row disappears even if the
@@ -574,11 +602,13 @@ export function useAdminStore() {
     // the row and surface the error to the caller.
     const previous = orders;
     setOrders(prev => prev.filter(o => o.id !== id));
+    setOrdersTotal(t => Math.max(0, t - 1));
     try {
       await orderApi.deleteOrder(id);
     } catch (error) {
       console.error('Failed to delete order:', error);
       setOrders(previous);
+      setOrdersTotal(t => t + 1);
       throw error;
     }
   }, [orders]);
@@ -589,12 +619,12 @@ export function useAdminStore() {
     // list/detail reflect the new status.
     try {
       await orderApi.updateOrderStatus(id, status, comment);
-      await fetchOrders();
+      await refreshOrderRow(id, { status: status as OrderStatus });
     } catch (error) {
       console.error('Failed to update order status:', error);
       throw error;
     }
-  }, [fetchOrders]);
+  }, [refreshOrderRow]);
 
   // ── Fetch Single Order ──────────────────────────────────────────────────
   const fetchOrderById = useCallback(async (id: string): Promise<Order | null> => {
@@ -652,6 +682,7 @@ export function useAdminStore() {
       return null;
     }
   }, []);
+  fetchOrderByIdRef.current = fetchOrderById;
 
   // ── Devices ───────────────────────────────────────────────────────────────
   const addDevice = useCallback(async (data: Omit<Device, 'id' | 'createdAt'>) => {
@@ -1218,6 +1249,7 @@ export function useAdminStore() {
 
   return {
     orders, addOrder, updateOrder, deleteOrder, updateOrderStatus, fetchOrders, fetchOrderById, loadingOrders, loadMoreOrders, ordersHasMore, ordersPage,
+    ordersTotal, loadingMoreOrders, ordersError,
     devices, addDevice, updateDevice, deleteDevice, loadingDevices, fetchDevices, loadMoreDevices, devicesHasMore,
     pricingEntries, addPricingEntry, updatePricingEntry, deletePricingEntry, bulkUpdatePricing, fetchPricing, loadingPricing, loadMorePricing, pricingHasMore,
     apiLogs, processApiOrder, fetchApiLogs, loadingApiLogs,

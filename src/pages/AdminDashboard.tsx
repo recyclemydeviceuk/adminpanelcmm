@@ -8,23 +8,34 @@ import AdminLayout from '../AdminLayout';
 import { useAdmin } from '../AdminContext';
 import { ORDER_STATUS_COLORS, ORDER_STATUS_LABELS } from '../types';
 import { dashboardApi, type DashboardStats, type RecentOrder, type StatusBreakdown } from '../api/dashboard';
+import { orderApi } from '../api/orders';
+import { cleanStatusValue } from '../components/StatusSelector';
 
 export default function AdminDashboard() {
   const { orders, devices, apiLogs } = useAdmin();
   const [dashboardStats, setDashboardStats] = useState<DashboardStats | null>(null);
   const [recentOrdersData, setRecentOrdersData] = useState<RecentOrder[]>([]);
   const [statusBreakdownData, setStatusBreakdownData] = useState<StatusBreakdown[]>([]);
+  const [breakdownTotal, setBreakdownTotal] = useState<number | null>(null);
+  const [apiOrdersCount, setApiOrdersCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     const fetchDashboardData = async () => {
       try {
         setLoading(true);
-        const [statsRes, recentRes, breakdownRes] = await Promise.allSettled([
+        // All counts come from the server. The full order list is no longer
+        // loaded into the panel (it crashed the backend).
+        const [statsRes, recentRes, breakdownRes, apiOrdersRes] = await Promise.allSettled([
           dashboardApi.getStats(),
           dashboardApi.getRecentOrders(6),
           dashboardApi.getStatusBreakdown(),
+          orderApi.getAllOrders({ source: 'API', page: 1, limit: 1 }),
         ]);
+        if (apiOrdersRes.status === 'fulfilled') {
+          const total = (apiOrdersRes.value as any)?.pagination?.total;
+          if (typeof total === 'number') setApiOrdersCount(total);
+        }
         if (statsRes.status === 'fulfilled') {
           const s = statsRes.value;
           // python_backend wraps in { success, data: { stats: {...} } }
@@ -40,6 +51,8 @@ export default function AdminDashboard() {
           const b = breakdownRes.value;
           const breakdown = (b as any)?.data?.breakdown || (b as any)?.breakdown || [];
           if (breakdown.length >= 0) setStatusBreakdownData(breakdown);
+          const total = (b as any)?.data?.total ?? (b as any)?.total;
+          if (typeof total === 'number') setBreakdownTotal(total);
         }
       } catch (error) {
         console.error('Failed to fetch dashboard data:', error);
@@ -61,16 +74,19 @@ export default function AdminDashboard() {
       const devicesActive = devices.filter(d => d.isActive).length;
       return { total, active, paid: paidCompleted, totalValue, apiOrders, apiErrors, devicesActive };
     }
+    const paidFromBreakdown = statusBreakdownData
+      .filter(item => ['COMPLETED', 'PAID'].includes(cleanStatusValue(item.status)))
+      .reduce((sum, item) => sum + item.count, 0);
     return {
       total: dashboardStats.orders.total,
       active: dashboardStats.orders.pending,
-      paid: orders.filter(o => ['COMPLETED', 'PAID'].includes(o.status)).length,
+      paid: statusBreakdownData.length ? paidFromBreakdown : orders.filter(o => ['COMPLETED', 'PAID'].includes(o.status)).length,
       totalValue: dashboardStats.revenue.total,
-      apiOrders: orders.filter(o => o.source === 'API').length,
+      apiOrders: apiOrdersCount ?? orders.filter(o => o.source === 'API').length,
       apiErrors: apiLogs.filter(l => !l.success).length,
       devicesActive: dashboardStats.devices.active,
     };
-  }, [dashboardStats, orders, devices, apiLogs]);
+  }, [dashboardStats, orders, devices, apiLogs, statusBreakdownData, apiOrdersCount]);
 
   const recentOrders = recentOrdersData.length > 0
     ? recentOrdersData.map(o => ({
@@ -95,6 +111,8 @@ export default function AdminDashboard() {
   const statusBreakdown = statusBreakdownData.length > 0
     ? statusBreakdownData.map(item => [item.status, item.count] as [string, number])
     : localStatusBreakdown;
+
+  const barTotal = breakdownTotal ?? statusBreakdown.reduce((sum, [, count]) => sum + count, 0);
 
   const recentLogs = apiLogs.slice(0, 5);
 
@@ -154,7 +172,7 @@ export default function AdminDashboard() {
                   <div className="flex-1 bg-gray-200 rounded-full h-1.5">
                     <div
                       className="bg-red-500 h-1.5 rounded-full"
-                      style={{ width: `${orders.length ? (count / orders.length) * 100 : 0}%` }}
+                      style={{ width: `${barTotal ? (count / barTotal) * 100 : 0}%` }}
                     />
                   </div>
                   <span className="text-xs font-semibold text-gray-600 w-5 text-right">{count}</span>
