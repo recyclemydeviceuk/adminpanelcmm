@@ -8,7 +8,6 @@ import {
 import AdminLayout from '../AdminLayout';
 import { useAdmin } from '../AdminContext';
 import { orderApi } from '../api/orders';
-import { dashboardApi } from '../api/dashboard';
 import type { Order, UtilityItem } from '../types';
 import StatusSelector, { cleanStatusValue, statusLabel, statusColor } from '../components/StatusSelector';
 
@@ -47,8 +46,11 @@ export default function AdminOrders() {
   const [showFilters, setShowFilters] = useState(false);
   const [selectedOrders, setSelectedOrders] = useState<Set<string>>(new Set());
   const [showBulkActions, setShowBulkActions] = useState(false);
-  const [statusCounts, setStatusCounts] = useState<{ status: string; count: number }[]>([]);
+  // Per-status counts for the CURRENT filters (everything except status), so
+  // the quick-filter buttons always match what the list shows when clicked.
+  const [statusCounts, setStatusCounts] = useState<Record<string, number>>({});
   const [statusCountsTotal, setStatusCountsTotal] = useState<number | null>(null);
+  const countsRequestRef = useRef(0);
 
   useEffect(() => {
     const t = setTimeout(() => setSearch(searchInput.trim()), 350);
@@ -76,24 +78,50 @@ export default function AdminOrders() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [serverFilters]);
 
-  // Status quick-filter counts come from the server's summary (all orders,
-  // test orders excluded) because only one page of orders is in the browser.
+  const countFilters = useMemo(() => ({
+    search: search || undefined,
+    source: sourceFilter || undefined,
+    paymentStatus: paymentFilter || undefined,
+    grade: gradeFilter || undefined,
+    network: networkFilter || undefined,
+    postageMethod: postageFilter || undefined,
+    dateFrom: dateFrom || undefined,
+    dateTo: dateTo || undefined,
+  }), [search, sourceFilter, paymentFilter, gradeFilter, networkFilter, postageFilter, dateFrom, dateTo]);
+
   const fetchStatusCounts = useCallback(async () => {
+    const requestId = ++countsRequestRef.current;
     try {
-      const res: any = await dashboardApi.getStatusBreakdown();
+      const res: any = await orderApi.getStatusCounts(countFilters);
+      if (requestId !== countsRequestRef.current) return;
       const data = res?.data || res;
-      setStatusCounts(data?.breakdown || []);
+      setStatusCounts(data?.counts || {});
       setStatusCountsTotal(typeof data?.total === 'number' ? data.total : null);
     } catch (err) {
+      if (requestId !== countsRequestRef.current) return;
       console.error('Failed to load status counts:', err);
     }
-  }, []);
+  }, [countFilters]);
   useEffect(() => { fetchStatusCounts(); }, [fetchStatusCounts]);
 
-  const countForStatus = (val: string) =>
-    statusCounts
-      .filter(c => cleanStatusValue(c.status) === cleanStatusValue(val))
-      .reduce((sum, c) => sum + c.count, 0);
+  // Same normalisation the server uses for the status filter and the counts.
+  const normStatus = (raw: string) => {
+    let s = String(raw || '');
+    if (s.includes('.')) s = s.split('.').slice(1).join('.');
+    return s.trim().toUpperCase().replace(/\s+/g, '_');
+  };
+  const countForStatus = (val: string) => statusCounts[normStatus(val)] ?? 0;
+  const knownStatusKeys = new Set(orderStatuses.map(s => normStatus(s.value || s.name)));
+  // Statuses present in the data but missing from the status list still get a
+  // button, so the buttons always add up to "All".
+  const unlistedStatuses = Object.keys(statusCounts).filter(k => k && !knownStatusKeys.has(k));
+
+  // After a status change or delete: refresh the counts, and the list too when
+  // a status filter is active (the row may no longer belong in it).
+  const refreshAfterChange = useCallback(() => {
+    fetchStatusCounts();
+    if (statusFilter) fetchOrders({ page: 1, ...serverFilters });
+  }, [fetchStatusCounts, fetchOrders, statusFilter, serverFilters]);
 
   // Load the next page when the marker under the table scrolls into view.
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
@@ -114,6 +142,7 @@ export default function AdminOrders() {
     try {
       await deleteOrder(id);
       setConfirmDelete(null);
+      fetchStatusCounts();
     } catch (err: any) {
       const detail = err?.response?.data?.detail;
       const message =
@@ -184,6 +213,7 @@ export default function AdminOrders() {
 
   const bulkUpdateStatus = async (statusValue: string) => {
     await Promise.all(Array.from(selectedOrders).map(id => updateOrder(id, { status: statusValue as any })));
+    refreshAfterChange();
     setSelectedOrders(new Set());
     setShowBulkActions(false);
   };
@@ -325,10 +355,20 @@ export default function AdminOrders() {
         <QuickFilter active={!statusFilter} label="All" count={statusCountsTotal ?? ordersTotal} onClick={() => setStatusFilter('')} />
         {orderStatuses.map(s => {
           const val = s.value || s.name;
+          const active = !!statusFilter && normStatus(statusFilter) === normStatus(val);
           const cnt = countForStatus(val);
-          if (!cnt) return null;
-          return <QuickFilter key={s.id} active={statusFilter === val} label={s.name} count={cnt} onClick={() => setStatusFilter(val)} color={s.color} />;
+          if (!cnt && !active) return null;
+          return <QuickFilter key={s.id} active={active} label={s.name} count={cnt} onClick={() => setStatusFilter(val)} color={s.color} />;
         })}
+        {unlistedStatuses.map(k => (
+          <QuickFilter
+            key={k}
+            active={!!statusFilter && normStatus(statusFilter) === k}
+            label={statusLabel(k, orderStatuses)}
+            count={statusCounts[k]}
+            onClick={() => setStatusFilter(k)}
+          />
+        ))}
       </div>
 
       <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden shadow-sm">
@@ -415,7 +455,7 @@ export default function AdminOrders() {
                         statuses={orderStatuses}
                         size="sm"
                         fallbackColor="bg-gray-100 text-gray-700"
-                        onSelect={async (newStatus) => { await updateOrder(o.id, { status: newStatus as any }); }}
+                        onSelect={async (newStatus) => { await updateOrder(o.id, { status: newStatus as any }); refreshAfterChange(); }}
                       />
                     </td>
                     <td className="px-4 py-3">

@@ -101,6 +101,11 @@ export const orderApi = {
     return api.get<OrdersResponse>(`/orders?${toQueryString(params)}`);
   },
 
+  /** Per-status counts for the same filters as the list (status excluded). */
+  async getStatusCounts(params?: Omit<OrderFilterParams, 'page' | 'limit' | 'sortBy' | 'sortOrder' | 'status'>) {
+    return api.get<{ counts: Record<string, number>; total: number }>(`/orders/status-counts?${toQueryString(params)}`);
+  },
+
   /** Server-side CSV export using the same filters as the orders list. */
   async exportOrders(params?: Omit<OrderFilterParams, 'page' | 'limit' | 'sortBy' | 'sortOrder'>) {
     return api.download(`/export/orders?${toQueryString(params)}`);
